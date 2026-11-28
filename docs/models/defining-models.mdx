@@ -48,6 +48,48 @@ fmt.Println(article.ID, article.CreatedAt, article.UpdatedAt) // all filled in
 
 Any model with a `time.Time` field named `CreatedAt` or `UpdatedAt` gets the same [timestamps](/lifecycle/timestamps).
 
+### In JSON {#base-json}
+
+`ant.Base` encodes with camelCase keys: `id`, `createdAt` and `updatedAt`. A model's own fields keep Go's names unless you tag them, so tag them to match:
+
+```go
+type Note struct {
+	ant.Base
+	Title string `json:"title"`
+	Body  string `json:"body"`
+}
+
+out, err := json.Marshal(note)
+// {"id":1,"createdAt":"2026-11-01T09:00:00Z","updatedAt":"2026-11-01T09:00:00Z","title":"Hello","body":"..."}
+```
+
+Before v0.6.0 the keys were `ID`, `CreatedAt` and `UpdatedAt`. Decoding ignores case, so a body or a stored document with the old keys still reads. To keep sending the old keys, or to send others, such as `created_at`, embed a base of your own in place of `ant.Base`. A field named `ID` is the key and `CreatedAt` and `UpdatedAt` are stamped by convention, so it works the same:
+
+```go
+type Base struct {
+	// spot-start
+	ID        int64     `json:"ID"`
+	CreatedAt time.Time `json:"CreatedAt"`
+	UpdatedAt time.Time `json:"UpdatedAt"`
+	// spot-end
+}
+
+type Invoice struct {
+	Base
+	Total int64
+}
+```
+
+A response type per endpoint, filled from the model, decouples the API from the table, and is the way to rename or hide one model's fields only. `encoding/json` drops a key that two embedded structs at the same depth both give, so a model that embeds `ant.Base` beside another struct with a field tagged `json:"id"` encodes neither. A field the model declares itself wins over the embedded one.
+
+A document stored before the upgrade, such as an `ant.JSON[Note]` snapshot, keeps its old keys in the column. Reading it still works, but a [containment or path condition](/models/custom-types#query-inside-json-postgresql) with the new keys misses it: see [JSON written before v0.6.0](/models/custom-types#json-keys-before-v060).
+
+{/*
+```go
+var note *Note
+```
+*/}
+
 ## Table and column names
 
 | Go | Database |
@@ -148,20 +190,24 @@ var naming ant.Naming
 
 | Model | Error |
 | --- | --- |
-| An unknown or misspelled tag key, such as `ant:"uniqe"` | `ant.ErrBadSchema`: `unknown tag key "uniqe"` |
+| An unknown or misspelled tag key, such as `ant:"uniqe"` | `ant.ErrBadSchema`: `unknown tag key "uniqe"`, and the keys ant has |
+| A GORM tag, such as `ant:"primaryKey"` or `ant:"size:100"` | `ant.ErrBadSchema`, with the ant spelling: a field named `ID` is the key, `b.Column(&...Name).Length(100)` in `Configure` |
+| A tag key in the wrong case, such as `readOnly` | `ant.ErrBadSchema`: write `readonly` |
 | A value on a key that takes none (`unique=false`), or none on one that needs it (`column=`) | `ant.ErrBadSchema` |
 | `prefix=` without `embedded` | `ant.ErrBadSchema` |
 | Two fields on one column, such as `UserID` and `UserId`, or two embedded structs that both have `Name` | `ant.ErrBadSchema`, naming both fields |
 | A relation slice of pointers, `[]*Post`, where `[]Post` is meant | `ant.ErrBadSchema` |
 | A struct embedded by pointer, `*Base` | `ant.ErrBadSchema`: embed the value |
 | A func, chan or `unsafe.Pointer` field | `ant.ErrBadSchema`: tag it `ant:"-"` |
-| A relation whose foreign key can't be found | `ant.ErrNoForeignKey` |
+| A relation whose foreign key can't be found | `ant.ErrNoForeignKey`, naming the fields it looked for and the `ForeignKey` call that names one |
+| A slice, map, array or plain struct field with no `driver.Valuer` and `sql.Scanner`, on MySQL, MariaDB, SQLite or SQL Server, whose drivers can't take it | `ant.ErrNoColumnType`, naming each such field: store it with [`ant.JSON[T]`](/models/custom-types#json) |
+| A table declared as a pointer, `*ant.Table[User]` | `ant.ErrBadSchema`: declare it as `ant.Table[User]` |
 
 ```go
 _, err := ant.Open[AppDB](ctx, postgres.Dialect, dsn)
-// ant: invalid schema: Typo.Email: unknown tag key "uniqe"
+// ant: invalid schema: Typo.Email: unknown tag key "uniqe"; ant's tag keys are ...
 ```
 
-A struct field with no tag and no exported fields of its own, such as `netip.Addr`, is a value the driver converts, so `*netip.Addr` is a nullable column.
+A struct field with no tag and no exported fields of its own, such as `netip.Addr`, is a value the driver converts, not an embedded struct. On PostgreSQL a `netip.Addr` is an `inet` column that allows `NULL`, since pgx writes the zero `netip.Addr` as `NULL`.
 
 <Tests path="model_definition" />

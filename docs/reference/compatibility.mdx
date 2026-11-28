@@ -29,9 +29,67 @@ ant runs on the `pgx` driver through `database/sql`. `pgxext` needs pgx. See [da
 
 ## Breaking changes so far
 
-The latest release is v0.3.2. Before it came v0.1.0, v0.2.0, v0.3.0 and v0.3.1.
+The latest release is v0.6.0. Before it came v0.1.0, v0.2.0, v0.3.0, v0.3.1, v0.3.2, v0.4.0, v0.5.0 and v0.5.1.
 
-### The next release
+### v0.6.0
+
+The JSON of ant's own structs changes, and two errors change shape:
+
+| Before | Now |
+| --- | --- |
+| `ant.Base` encoded as `{"ID":1,"CreatedAt":...,"UpdatedAt":...}` | `{"id":1,"createdAt":...,"updatedAt":...}`. `ant.Page` is `items`, `total`, `number`, `size`, and `ant.CursorPage` `items`, `next`. `postgres.Point`, `postgres.Partition` and `metrics.Sample` are camelCase too. Old keys still decode. To keep sending them, see [ant.Base in JSON](/models/defining-models#base-json) |
+| A JSON column holding one of those structs matched conditions on its old keys | Rows written before keep the old keys until written again, so `JSONContains` with the new keys misses them. See [JSON written before v0.6.0](/models/custom-types#json-keys-before-v060) |
+| A write that failed field rules returned the first failure, an `*ant.ValidationError` | It joins one per failing field, even for one. `errors.As` finds the first, and `err.(*ant.ValidationError)` never matches. See [read the error](/lifecycle/validation#read-the-error) |
+| `drift` left out `b.View` models | It fails on a missing view, or a column the model reads that the view lacks. See [drift](/migrations/commands#look-at-the-database) |
+
+The rest are additions and fixes:
+
+- `ids.UUIDv7[uuid.UUID]` fills a `uuid.UUID` key, a `uuid` column on PostgreSQL. See [keys](/models/keys#generate-the-key-in-go) and [a UUID key on every model](/models/keys#a-uuid-key-on-every-model).
+- Joins and projections have `Count`, `Exists`, `ToSQL`, `ToSQLContext` and `Debug`, and `Debug` logs every `SELECT` a query runs. See [count joined rows](/queries/joins#count-joined-rows).
+- `InsertFrom` takes `ant.WithConflict`. See [skip rows the target already has](/writing/bulk#insert-from-with-conflict).
+- `After` pages a column that can be NULL once its order says `NullsFirst` or `NullsLast`. See [page a column that can be NULL](/queries/ordering-and-paging#cursor-nulls).
+- `diff --rename item_status.banned=blocked` renames an enum value in place. `drift` lists the types the models use and don't create, and `db-show` lists materialized views. See [rename an enum value](/migrations/generated-sql#rename-an-enum-value).
+- `Explain` works on MySQL, MariaDB and SQLite, and plans `IncludeJoined`'s join. See [Explain](/tooling/inspecting-queries#explain).
+- On SQLite, `ForUpdate` and `ForShare` work in a writable transaction on a `_txlock=immediate` DSN. See [row locks](/reference/databases#row-locks).
+- [antvet](/tooling/antvet#queries-built-up-in-a-variable) follows a query built up in a variable.
+- `IncludeJoined` applies the relation's `Where`, `Morph` type and `Latest` or `Oldest`. On SQL Server an ordered subquery, and `Distinct` with paging, no longer fail. `Find` after a bulk delete reads the row again. Retyping a `bool` column to a number, or back, migrates. `Exists` honours `Distinct` and `Offset`. Monthly partitions are found by their bounds. Errors for a field of the wrong model or kind name the field.
+
+### v0.5.1
+
+A SQLite DSN must choose `busy_timeout` and `_txlock` as well as `foreign_keys`, as in `_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_txlock=immediate`, or `ant.Open` refuses it. `busy_timeout(0)` and `_txlock=deferred` keep the driver's defaults on purpose. See [the DSN settings](/reference/databases#import-a-driver).
+
+- Field rules skip a zero `default=` field on insert, where the database fills it, and still check it on update and `Upsert`. See [fields the database fills](/lifecycle/validation#fields-the-database-fills).
+- A row added to a scoped relation gets the values of the scope's `Eq` conditions. See [add to a scoped relation](/relations/advanced#add-to-a-scoped-relation).
+- On SQLite, `MinOf`, `MaxOf` and the other aggregates of a time read into a time field.
+- `drift` reports a serial column that draws from another sequence than the models'.
+- antvet reports a field pointer that isn't a probe in `Latest`, `Oldest`, `Load` and `Recursive`.
+
+### v0.5.0
+
+Code that filters on nullable columns, or writes from a hook, will notice these:
+
+| Before | Now |
+| --- | --- |
+| `Ne`, `NotIn` and `Not(Eq(...))` with a value left out the rows where a nullable column is NULL | They match them: `bio <> $1 OR bio IS NULL`. `Gt`, `Lt` and `Not(Gt(...))` still never match NULL. See [NULL](/queries/conditions#null) |
+| `OrderBy`, `Gt` to `Between`, `Sum`, `Inc` and the other helpers took only `ant.Ordered` or `ant.Number` fields | They take a field of any type, so nullable, `uuid.UUID`, `decimal.Decimal` and `ant.DeletedAt` fields compile, and the database checks the column. `ant.Ordered` and `ant.Number` are deprecated |
+| A query or write in a hook through another context, such as a global `db`, ran outside the write's transaction | The hook's `ctx` is bound to the transaction, as by the new `ant.InTx`, so it runs there and rolls back with the write. See [write from a hook](/lifecycle/hooks-and-observers#write-from-a-hook) |
+| An entity read with `With` on a session wasn't tracked, so its changes were never saved | It is tracked. Its computed fields are never written |
+| Replacing or clearing a loaded has-one kept the old row | It deletes the old row, or clears its foreign key if that is nullable. See [replace or clear a has-one](/tracking/changing-relations#replace-a-has-one) |
+
+The rest are fixes, refusals of what used to fail later, and additions:
+
+- A comparison with a nil pointer, such as `Gt` or `Between`, matches nothing, as in SQL. Only `Eq`, `Ne` and `In` turn nil into `IS NULL`.
+- `Inc` on a nullable column counts a NULL from 0, and a step with a fraction on an integer field is refused.
+- `ant.Project` reads a NULL from a left join, or from an aggregate over no rows, into a plain field as its zero value, where it failed. Wrap the expression in the new `ant.Nullable` and use an `sql.Null[V]` field to keep the NULL. See [NULL in a plain field](/queries/projections#null-in-a-plain-field).
+- Code that holds `db`, such as a repository, runs in a transaction when given `ctx := ant.InTx(ctx, tx)`. See [code that holds db](/transactions#code-that-holds-db).
+- Inserting a `uuid.UUID` or `string` key at its zero value returns the new `ant.ErrZeroKey`, where it was written as it was. See [string and UUID keys](/models/keys#string-and-uuid-keys).
+- `ant.DeletedAt` encodes to JSON as `null` or a time, where it wrote `{"V": ..., "Valid": ...}`. It decodes all three. See [in JSON](/lifecycle/soft-deletes#json).
+- On MySQL, MariaDB, SQLite and SQL Server, `ant.Open` refuses a slice, map or plain struct field with `ant.ErrNoColumnType`, including a type defined as `time.Time`, where the first write failed. It also refuses a `*ant.Table[T]` field, which panicked on first use. See [what Open refuses](/models/defining-models).
+- Errors say what to write instead: a GORM tag such as `primaryKey` or `size:100` names ant's spelling, a relation with no foreign key names the fields ant looked for, and `ant.Open[*AppDB]` says to give the struct type. A table that doesn't exist gives `ant.SQLState(err) == "42P01"` on every database, with a hint to create it. See [errors](/tooling/errors).
+- `FieldRef.Asc` and `FieldRef.Desc` order by a column chosen at run time. See [sort from a request](/queries/ordering-and-paging#sort-from-a-request).
+- [antvet](/tooling/antvet) reports a change saved through a context that did not load the entity, which `SaveChanges` leaves out.
+
+### v0.4.0
 
 It changes how tracking starts, which most code that saves will notice:
 
@@ -41,13 +99,16 @@ It changes how tracking starts, which most code that saves will notice:
 | `ant.Session(db)` of a root opened with `WithTracking(false)` didn't track | A session tracks unless given `WithTracking(false)` |
 | A rolled-back transaction left what it loaded in the tracker | A rollback forgets what its transaction began tracking |
 
+On PostgreSQL, standard Go types take PostgreSQL's own column, and ant reads them back: `time.Duration` is `interval`, `net.IP` and `netip.Addr` are `inet`, `netip.Prefix` is `cidr`, `json.RawMessage` and a map with string keys are `jsonb`, `decimal.Decimal` is `numeric`, and a plain slice is an array, as `[]string` is `text[]`. A `time.Duration` was `bigint`, and a `net.IP` and a `json.RawMessage` were `bytea`, so the next `diff` of tables ant made converts those columns and their values. `.Type("bigint")` on a column keeps it as it is. See [columns made by earlier releases](/migrations/models-to-tables#columns-made-by-earlier-releases).
+
 The rest of the changes are refusals of what ant used to misread, and fixes:
 
-- `ant.Open` resolves every relation and refuses an unknown tag key, a flag key with a value, two fields on one column, `[]*Post`, an embedded `*Base`, func and chan fields, a many-to-many with no `Through` or with one column for both sides, and a SQLite DSN that doesn't set `foreign_keys`. It reports every broken model at once.
+- `ant.Open` resolves every relation and refuses an unknown tag key, a flag key with a value, two fields on one column, `[]*Post`, an embedded `*Base`, func and chan fields, a many-to-many with no `Through` or with one column for both sides, and a SQLite DSN that doesn't set `foreign_keys` (from v0.5.1, also `busy_timeout` and `_txlock`). It reports every broken model at once.
 - An update reads back `readonly` columns, an after hook's edit to its entity is saved by the next `SaveChanges`, an upsert's update writes the zero a `default` field holds, and an upsert repeats a partial unique index's condition.
 - `ant.SchemaOf` takes options, and `migrate.Config.Options` passes the application's to the migrate program. `ant.ErrNoTracking` and `schema.Repartition` are new.
 - Migrations refuse a file with its own `BEGIN` or `COMMIT` that runs in ant's transaction, a `-- ant:no-transaction` below the first statement, a missing versions folder, `up --to` an unknown version, and `baseline` with no version when more than one migration is left. `repair` refuses a version applied as another migration, and `diff` and `check` a snapshot written for a file that is gone. `status --check` fails while anything waits.
 - Generated SQL: a new required foreign key column is added `NULL`, then `SET NOT NULL`; a foreign key column takes its target's type; enum and sequence names are quoted where columns use them; two default names that collide are refused; a concurrent index build drops a leftover first; partitioning changes are reported. `adopt` leaves out `OWNER TO`, `GRANT` and `REVOKE`.
+- `IncludeJoined` and a projection with a `LeftJoin` read a joined side's `netip.Addr`, slices and `[16]byte`, which failed with `unsupported Scan`. `Avg` and `AvgOf` of a `time.Duration` read an `interval`'s average as nanoseconds.
 
 ### v0.3.2
 

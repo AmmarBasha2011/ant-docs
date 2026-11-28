@@ -148,6 +148,24 @@ posts, err := db.Posts.IncludeJoined(&Posts.User).OrderBy(&Posts.Title).All(ctx)
 // ORDER BY "posts"."title"
 ```
 
+It loads the same row `IncludeOne` does. A [scoped relation](/relations/advanced#scoped-relations-and-latest-of-many) keeps its `Where` and its `Morph` type in the join's `ON`, and a has-one with `Latest` or `Oldest` joins only the row it picks, so each parent comes back once:
+
+```go
+// Newest is HasOne(...).Latest(&Novels.Year)
+// spot-next-line
+novelists, err := db.Novelists.IncludeJoined(&Novelists.Newest).All(ctx)
+// SELECT "novelists"."id", ..., "ant_joined0"."id", ...
+// FROM "novelists" LEFT JOIN "novels" AS "ant_joined0"
+//   ON "novelists"."id" = "ant_joined0"."novelist_id"
+//   AND "ant_joined0"."id" = (
+//     SELECT "ant_joined0_pick"."id" FROM "novels" AS "ant_joined0_pick"
+//     WHERE "ant_joined0_pick"."novelist_id" = "novelists"."id"
+//     ORDER BY "ant_joined0_pick"."year" DESC, "ant_joined0_pick"."id" LIMIT $1
+//   )
+```
+
+The pick names its row by the target's key, so a picked has-one whose target has a composite key returns `ant.ErrNotImplemented`: load it with `IncludeOne`.
+
 To filter or order on the parent, use a [join](/queries/joins). `IncludeJoined` can't load where a query is not read as rows of its model, so `Each`, set operations, `From`, `FromCTE`, `Recursive` and `JoinSub` refuse it with `ant.ErrIncludeInEach` or `ant.ErrIncludeInSubquery`, as they refuse `Include`.
 
 ## Include and tracked entities
@@ -173,6 +191,30 @@ users, err := session.Users.Include(&Users.Posts).All(ctx) // then read
 Without the save, the second query replaces `alice.Posts` with the stored rows and drops the draft. An entity that was inserted with its relations starts out tracked as if loaded with them. See [changing relations](/tracking/changing-relations).
 
 `Include` sets each parent's relation in one write, so a parent never shows half its rows. A parent that appears twice is filled once.
+
+## Encode a loaded graph as JSON {#json}
+
+A session holds one instance per row. Load users with their posts and the posts' authors, and `alice.Posts[0].User` is `alice` itself, so the graph loops back and `encoding/json` refuses it:
+
+```go
+import "encoding/json"
+
+authors := func(q *ant.Query[Post]) *ant.Query[Post] {
+	return q.IncludeOne(&Posts.User)
+}
+
+session := ant.Session(db)
+
+alice, err := session.Users.Include(&Users.Posts, authors).Find(ctx, id)
+// spot-next-line
+_, err = json.Marshal(alice) // json: unsupported value: encountered a cycle via ...
+
+tree, err := session.Users.NoTracking().Include(&Users.Posts, authors).Find(ctx, id)
+// spot-next-line
+_, err = json.Marshal(tree) // a tree: each post has an author of its own
+```
+
+A context that does not track builds a new instance for each row it reads, so its graph is a tree. To encode a tracked graph, read it with `NoTracking()`, map it to a response type, or tag the back reference `json:"-"`.
 
 ## Load relations later
 
@@ -259,14 +301,37 @@ writers, err := db.Writers.
 // FROM "writers"
 ```
 
+On a [session](/tracking/sessions) the rows stay tracked, so a change to a writer is saved by `SaveChanges`. The computed fields are never compared or written: changing `ArticleCount` saves nothing.
+
 {/*
 ```go
 type PageDB struct {
 	ant.Context
-	Users   ant.Table[User]
-	Posts   ant.Table[Post]
-	Writers ant.Table[Writer]
+	Users     ant.Table[User]
+	Posts     ant.Table[Post]
+	Writers   ant.Table[Writer]
+	Novelists ant.Table[Novelist]
 }
+
+type Novelist struct {
+	ID     int64
+	Newest *Novel
+}
+
+func (Novelist) Configure(b *ant.ModelBuilder[Novelist]) {
+	b.HasOne(&Novelists.Newest).ForeignKey(&Novels.NovelistID).Latest(&Novels.Year)
+}
+
+type Novel struct {
+	ID         int64
+	NovelistID int64
+	Year       int
+}
+
+var (
+	Novelists = ant.Fields[Novelist]()
+	Novels    = ant.Fields[Novel]()
+)
 ```
 */}
 

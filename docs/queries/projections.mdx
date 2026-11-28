@@ -33,7 +33,7 @@ summaries, err := db.Posts.
 // WHERE "posts"."published" = $1
 ```
 
-The result has `All`, `First` and `Each`, and yields `[]Summary`, not a slice of pointers.
+The result has `All`, `First` and `Each`, and yields `[]Summary`, not a slice of pointers. It also has `Count` and `Exists`, which count the [joined rows](/queries/joins#count-joined-rows).
 
 ## Shape rows in SQL with Project
 
@@ -52,7 +52,24 @@ summaries, err := ant.Project[Summary](
 // WHERE "posts"."published" = $1
 ```
 
-`IntoExpr` maps an [expression](/queries/expressions). A column that can be `NULL` needs a nullable destination.
+A projection has `Count`, `Exists`, `ToSQL`, `ToSQLContext` and `Debug`. It always counts over a subquery of its columns, since an aggregate in its columns makes one row of many, and a set-returning function many of one:
+
+```go
+// spot-start
+total, err := ant.Project[Summary](
+	db.Posts.Join(&Posts.User).Where(ant.Eq(&Posts.Published, true)),
+	ant.Into(&Summaries.Author, &Users.Name),
+	ant.Into(&Summaries.Title, &Posts.Title),
+).Count(ctx)
+// spot-end
+// SELECT COUNT(*) FROM (
+//   SELECT "users"."name" AS "ant_1", "posts"."title" AS "ant_2"
+//   FROM "posts" JOIN "users" ON "posts"."user_id" = "users"."id"
+//   WHERE "posts"."published" = $1
+// ) AS "ant_counted"
+```
+
+`IntoExpr` maps an [expression](/queries/expressions).
 
 ```go
 ant.Project[Summary](
@@ -61,6 +78,31 @@ ant.Project[Summary](
 )
 // SELECT UPPER("users"."name") AS "author" FROM "users" WHERE "users"."name" = $1
 ```
+
+### NULL in a plain field {#null-in-a-plain-field}
+
+A column of a left join's side with no match, or an aggregate over no rows, is `NULL`. `Project` reads it into a plain field as the field's zero value, as `MaxOf` returns one. To tell no row from a stored zero, wrap the expression in `ant.Nullable` and map it to an `sql.Null` field:
+
+```go
+type Newest struct {
+	Author string
+	PostID sql.Null[int64]
+}
+
+var Newests = ant.Fields[Newest]()
+
+newest, err := ant.Project[Newest](
+	db.Users.LeftJoinMany(&Users.Posts).GroupBy(&Users.Name),
+	ant.Into(&Newests.Author, &Users.Name),
+	// spot-next-line
+	ant.IntoExpr(&Newests.PostID, ant.Nullable(ant.Max(&Posts.ID))),
+).All(ctx)
+// SELECT "users"."name" AS "author", MAX("posts"."id") AS "post_id"
+// FROM "users" LEFT JOIN "posts" ON "users"."id" = "posts"."user_id"
+// GROUP BY "users"."name"
+```
+
+An author with no posts gets `PostID.Valid == false`. A pointer field does the same with an expression of the pointer type. A model read (`All`, `First`, `Find`) still refuses a `NULL` in a field that can't hold it, since there it means the model and the table disagree.
 
 `Project` is also how [grouped results](/queries/aggregates-and-grouping) and [window functions](/queries/window-functions) come back.
 
